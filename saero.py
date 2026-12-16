@@ -1,23 +1,52 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Aero（新系统）sAERO 批量分配 / 领取 —— Qt 界面版 v3
+Aero（新系统）sAERO 批量分配 / 领取 + 组 LP / LP 奖励 —— Qt 界面版 v10
 
 界面（极简）：
-- inputdata 粘贴框：粘贴一笔 allocate 交易的 inputdata，点「解析」提取目标池地址
-  （日志显示解析结果，并设为分配目标池；不解析时用默认 WETH/cbBTC 池）。
-- 按钮行：分配・试运行 / 分配・执行 / 领取・试运行 / 领取・执行 / 停止，
+- inputdata 粘贴框：粘贴一笔 allocate 交易的 inputdata 后自动解析，并立即替换
+  分配目标池（无需再点按钮；日志显示解析结果。框为空时用默认 WETH/cbBTC 池，
+  清空已粘贴内容也会恢复默认池；内容无效时不会启动分配）。
+- 第一行按钮：分配・试运行 / 分配・执行 / 领取・试运行 / 领取・执行 / 停止，
   同行有地址间隔（随机秒数区间）与「随机打乱」「强投」勾选与 Gas（0=自动估算；实测一笔 allocate 约需 105 万 gas，RPC 估算报错时填 2000000 手动值）。
+- 第二行按钮（v6 新增，与第一行共用间隔/打乱/Gas）：组LP・试运行 / 组LP・执行 /
+  LP奖励・试运行 / LP奖励・执行，同行有「最小入池 $」与「滑点 bps」（组 LP 用）。
 - 下方为日志框。私钥固定读脚本同目录（或当前目录）的 vote.txt，每次运行前重新读取；
   RPC 固定 mainnet.base.org，不在界面显示。
 
 逻辑（与 aero_allocate_batch.py 一致，均已链上核实）：
 - 分配：枚举每钱包全部 sAERO 仓位，全额投目标池，调 Allocator.allocate
-  （编码已用两笔真实交易逐字节复刻验证）；链级已全额分配默认跳过（防刷新 47h 冷却），
-  勾选「强投」可强制；是否可投以 eth_call 模拟为准。
+  （编码已用两笔真实交易逐字节复刻验证）；跳过判断是「池感知」的（v9）：只有已全额
+  且全部投在目标池才跳过；已全额但在别的池，不勾强投也会整体改投到目标池；
+  「强投」只剩一个含义：已在目标池全额投好也要重投一遍（刷新冷却）。是否可投以 eth_call 模拟为准。
 - 领取：调 Allocator.claimRewards 领手续费（earnedFees）+ 激励（earnedIncentives），
   池与奖励管理器全部按仓位链上分配自动识别，无需设置池/代币合约。
 - 新系统没有 rebase，sAERO 面值固定，收益只走领取这条线。
+- 组 LP（并入 aero_lp_qt_v6 的已验证逻辑）：AERO/USDC 全范围池 0xF634058d…，
+  按低边组（不调平、不换币），经 MetaRouter 一笔原子完成组 LP + 100% 质押进
+  gauge 0xd424BA8c…；编码与用户手动 tx 逐字节比对验证；授权按需 + 轮询确认、
+  execute 模拟重试、质押复核轮询 60 秒，复核超时记「待复核」不算失败。
+- v10 界面修正（2026-12-16，用户要求恢复原版操作）：移除「解析目标池」按钮，
+  inputdata 一粘贴就自动解析并替换默认目标池；清空输入框恢复默认池。编辑中的
+  半截/无效内容不刷失败日志、也不会误改目标池，但启动分配前会严格复核并拦截。
+- v9 修正（2026-11-09，用户反馈「不勾强投就不执行投票」）：v8 及以前的跳过判断只看
+  链级总额、不看投在哪个池——仓位已全额投在别的池时，换目标池跑分配会被全部跳过、
+  什么都不发生；勾强投虽能改投（普通全额仓位实测模拟通过，不会报错，之前的崩溃只是
+  超额仓位的负 delta，已在 v7 修掉），但不该靠强投。v9 改为池感知判断（见上）。
+- v8 新增（2026-11-09，用户指定）：第一行加「最小分配」设定（默认 10 AERO）——分配时
+  仓位可分配额小于该值的跳过（用户理由：这类小仓位多为没锁满 4 年、接近解锁期限的，
+  不值得再投；经确认按金额而非剩余锁仓时间过滤），填 0 关闭；只作用于分配，领取/LP 不受影响。
+- v7 修复（2026-11-09）：①超额分配仓位（链级已分配 > 当前余额，如部分 sAERO 被转出/
+  存入 Autopilot 后）——v6 在强投时算出负 delta、构造交易抛异常且没人接住，PyQt 把逃出
+  QThread.run() 的异常当致命错误 abort 了整个进程（整批中断）。合约本身也不允许调减：
+  gauge 合计必须 == 已分配 + delta 且 delta 不可为负（ChainAllocationMismatch 实测）。
+  v7 的处理：不强投 → 明确日志后跳过；强投 → 保持链级总额不变、整体改投目标池
+  （delta=0、gauge 金额 = 已分配额，已实测模拟通过）。②防崩安全网：每个地址的处理
+  整体兜底捕获，单个地址任何异常只记录跳过、绝不中断整批，汇总写 CSV 也单独兜底。
+- LP 奖励领取（v6 新增）：LP 质押在 gauge 的排放（AERO）走 gauge.earned(地址) 读取、
+  gauge.claimEmissions(地址, 地址) 本人领取（合约 NotAuthorized 校验：只能领自己的，
+  或经 approveForClaim 授权的代领）；链上 EmissionsClaimed 事件与官方路径一致。
+  发送后轮询钱包 AERO 到账确认，超时同样记「待复核」。
 未完成项追加到 aero_allocate_failed.csv。
 """
 
@@ -31,6 +60,7 @@ from datetime import datetime, timezone
 try:
     from web3 import Web3
     from web3.exceptions import ContractLogicError
+    from eth_abi import encode as abi_encode
 except ImportError:
     print("需要 web3:  pip install web3")
     sys.exit(1)
@@ -38,8 +68,9 @@ except ImportError:
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPushButton, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMessageBox, QPushButton, QSpinBox, QTextEdit, QVBoxLayout,
+    QWidget,
 )
 
 # ---------- 已链上核实的地址（Base） ----------
@@ -124,6 +155,8 @@ LEAF_ABI = [
 FR_ABI = [
     {"inputs": [{"name": "_gauge", "type": "address"}], "name": "gaugeToRewards",
      "outputs": [{"name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [{"name": "_target", "type": "address"}], "name": "targetToGauge",
+     "outputs": [{"name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
 ]
 MGR_ABI = [
     {"inputs": [{"name": "_tokenId", "type": "uint256"}, {"name": "_maxCheckpoints", "type": "uint256"}],
@@ -134,6 +167,12 @@ MGR_ABI = [
      "name": "earnedIncentives", "outputs": [{"name": "", "type": "uint256"}],
      "stateMutability": "view", "type": "function"},
     {"inputs": [], "name": "incentiveCount", "outputs": [{"name": "", "type": "uint256"}],
+     "stateMutability": "view", "type": "function"},
+    {"inputs": [{"name": "_programId", "type": "uint256"}], "name": "incentive",
+     "outputs": [{"name": "", "type": "tuple", "components": [
+         {"name": "token", "type": "address"}, {"name": "totalReward", "type": "uint256"},
+         {"name": "rate", "type": "uint256"}, {"name": "startTime", "type": "uint256"},
+         {"name": "endTime", "type": "uint256"}, {"name": "creator", "type": "address"}]}],
      "stateMutability": "view", "type": "function"},
     {"inputs": [], "name": "MAX_CHECKPOINT_ITERATIONS", "outputs": [{"name": "", "type": "uint256"}],
      "stateMutability": "view", "type": "function"},
@@ -146,6 +185,113 @@ ERC20_MIN_ABI = [
     {"inputs": [], "name": "symbol", "outputs": [{"name": "", "type": "string"}],
      "stateMutability": "view", "type": "function"},
 ]
+
+# ---------- 组 LP / LP 奖励（与 aero_lp_qt_v6 同一套地址与逻辑） ----------
+AERO_TOKEN = Web3.to_checksum_address("0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee")   # 新 AERO（池 token0）
+USDC_TOKEN = Web3.to_checksum_address("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")
+LP_POOL = Web3.to_checksum_address("0xF634058dC94e6BF8e828E27621320C423bC8B18E")      # 全范围 Basic 池
+LP_FACTORY = Web3.to_checksum_address("0x8E6a9FCd1d638CC760Ffba397605Fe3355dE76D2")
+LP_GAUGE = Web3.to_checksum_address("0xd424BA8ca9d4E278753DE76651a0095451e65cD1")
+META_ROUTER = Web3.to_checksum_address("0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98")
+MAX_U256 = 2 ** 256 - 1
+CMD_ADD_LIQUIDITY, CMD_STAKE_GAUGE = 0x22, 0x29
+
+LP_ERC20_ABI = [
+    {"name": "balanceOf", "type": "function", "stateMutability": "view",
+     "inputs": [{"name": "a", "type": "address"}], "outputs": [{"name": "", "type": "uint256"}]},
+    {"name": "allowance", "type": "function", "stateMutability": "view",
+     "inputs": [{"name": "o", "type": "address"}, {"name": "s", "type": "address"}],
+     "outputs": [{"name": "", "type": "uint256"}]},
+    {"name": "approve", "type": "function", "stateMutability": "nonpayable",
+     "inputs": [{"name": "s", "type": "address"}, {"name": "v", "type": "uint256"}],
+     "outputs": [{"name": "", "type": "bool"}]},
+]
+LP_POOL_ABI = [
+    {"name": "getReserves", "type": "function", "stateMutability": "view", "inputs": [],
+     "outputs": [{"name": "r0", "type": "uint256"}, {"name": "r1", "type": "uint256"},
+                 {"name": "ts", "type": "uint256"}]},
+    {"name": "totalSupply", "type": "function", "stateMutability": "view", "inputs": [],
+     "outputs": [{"name": "", "type": "uint256"}]},
+]
+LP_GAUGE_ABI = [
+    {"name": "balanceOf", "type": "function", "stateMutability": "view",
+     "inputs": [{"name": "a", "type": "address"}], "outputs": [{"name": "", "type": "uint256"}]},
+    {"name": "earned", "type": "function", "stateMutability": "view",
+     "inputs": [{"name": "a", "type": "address"}], "outputs": [{"name": "", "type": "uint256"}]},
+    {"name": "deferredEmissions", "type": "function", "stateMutability": "view",
+     "inputs": [{"name": "a", "type": "address"}], "outputs": [{"name": "", "type": "uint256"}]},
+    {"name": "claimEmissions", "type": "function", "stateMutability": "nonpayable",
+     "inputs": [{"name": "account", "type": "address"}, {"name": "recipient", "type": "address"}],
+     "outputs": []},
+]
+LP_ROUTER_ABI = [
+    {"name": "execute", "type": "function", "stateMutability": "payable",
+     "inputs": [{"name": "commands", "type": "bytes"}, {"name": "inputs", "type": "bytes[]"},
+                {"name": "deadline", "type": "uint256"}], "outputs": []},
+]
+
+
+class LpPlanner:
+    """组 LP 规划（低边逻辑）：价值低的一边定额，另一边按池储备比例配量；不换币。"""
+
+    def __init__(self, w3):
+        self.w3 = w3
+        self.pool = w3.eth.contract(address=LP_POOL, abi=LP_POOL_ABI)
+
+    def reserves(self):
+        r0, r1, _ = self.pool.functions.getReserves().call()
+        return r0, r1
+
+    @staticmethod
+    def trim(spend_a, spend_u, r_a, r_u):
+        if spend_a * r_u <= spend_u * r_a:
+            return spend_a, spend_a * r_u // r_a
+        return spend_u * r_a // r_u, spend_u
+
+    def plan(self, bal_a, bal_u, min_deploy_usd, slip_bps):
+        r_a, r_u = self.reserves()
+        price = (r_u / 1e6) / (r_a / 1e18)          # 1 AERO = price USDC
+        val_a = bal_a / 1e18 * price
+        val_u = bal_u / 1e6
+        total = val_a + val_u
+        p = {"r_a": r_a, "r_u": r_u, "price": price, "total_usd": total,
+             "skip": None}
+        if bal_a <= 0 or bal_u <= 0:
+            have = "AERO" if bal_a > 0 else ("USDC" if bal_u > 0 else "两种代币")
+            p["skip"] = f"只有 {have}（另一边为 0），按低边逻辑不组 LP"
+            return p
+        use_a, use_u = self.trim(bal_a, bal_u, r_a, r_u)
+        paired_usd = use_a / 1e18 * price + use_u / 1e6
+        if paired_usd < min_deploy_usd:
+            p["skip"] = f"按低边可入池 ${paired_usd:.2f} < 最小入池 ${min_deploy_usd}"
+            return p
+        slip = 10000 - slip_bps
+        supply = self.pool.functions.totalSupply().call()
+        p.update({"spend_a": use_a, "spend_u": use_u,
+                  "use_a": use_a, "use_u": use_u,
+                  "min_a": use_a * slip // 10000, "min_u": use_u * slip // 10000,
+                  "exp_lp": supply * use_a // r_a if r_a else 0,
+                  "paired_usd": paired_usd,
+                  "left_a": bal_a - use_a, "left_u": bal_u - use_u,
+                  "post_ra": r_a, "post_ru": r_u})
+        return p
+
+
+def encode_lp_inputs(plan):
+    """按官方手动 tx 的结构拼 execute 的 (commands, inputs)：只组 LP + 质押，无 swap。"""
+    cmds, inputs = [], []
+    add_blob = abi_encode(
+        ["(address,address,address,bool,(uint8,uint256),(uint8,uint256),bool,bool,uint256,uint256,address,uint256)"],
+        [(LP_FACTORY, AERO_TOKEN, USDC_TOKEN, False,
+          (0, plan["spend_a"]), (0, plan["spend_u"]), True, True,
+          plan["min_a"], plan["min_u"], META_ROUTER, 0)])
+    cmds.append(CMD_ADD_LIQUIDITY)
+    inputs.append(add_blob)
+    payload = abi_encode(["(uint8,uint256)", "bool"], [(1, 1_000_000), False])  # Pips 100% 质押
+    stake_blob = abi_encode(["address", "bytes"], [LP_GAUGE, payload])
+    cmds.append(CMD_STAKE_GAUGE)
+    inputs.append(stake_blob)
+    return bytes(cmds), inputs
 
 
 def load_keys(path):
@@ -217,9 +363,10 @@ class Worker(QThread):
     log = pyqtSignal(str)
     finished_all = pyqtSignal()
 
-    def __init__(self, mode, execute, keys, pool, force, iv_min, iv_max, gas_limit=0):
+    def __init__(self, mode, execute, keys, pool, force, iv_min, iv_max, gas_limit=0,
+                 min_deploy_usd=2.0, slip_bps=50, min_alloc=10.0):
         super().__init__()
-        self.mode = mode            # "allocate" | "claim"
+        self.mode = mode            # "allocate" | "claim" | "lp" | "lpclaim"
         self.execute = execute
         self.keys = keys            # [(行号, 私钥)]（顺序可能已打乱）
         self.pool = pool
@@ -227,6 +374,10 @@ class Worker(QThread):
         self.iv_min = iv_min        # 地址间隔随机区间（秒）
         self.iv_max = iv_max
         self.gas_limit = gas_limit  # 0 = 自动估算
+        self.min_deploy_usd = min_deploy_usd  # 组 LP：最小入池金额（美元）
+        self.slip_bps = slip_bps              # 组 LP：滑点（基点）
+        self.min_alloc = min_alloc            # 分配：可分配额小于此值（AERO）跳过，0 = 不启用
+        self.lp_ctx = None          # 组 LP / LP 奖励模式的合约组，run() 里构建
         self._stop = False
         self.results = []
 
@@ -294,6 +445,14 @@ class Worker(QThread):
             return
         alloc = w3.eth.contract(address=ALLOCATOR, abi=ALLOC_ABI)
         ve = w3.eth.contract(address=VOTING_ESCROW, abi=VE_ABI)
+        if self.mode in ("lp", "lpclaim"):
+            self.lp_ctx = (
+                w3.eth.contract(address=AERO_TOKEN, abi=LP_ERC20_ABI),
+                w3.eth.contract(address=USDC_TOKEN, abi=LP_ERC20_ABI),
+                w3.eth.contract(address=LP_GAUGE, abi=LP_GAUGE_ABI),
+                w3.eth.contract(address=META_ROUTER, abi=LP_ROUTER_ABI),
+                LpPlanner(w3),
+            )
         total = len(self.keys)
         for idx, (ln, key) in enumerate(self.keys):
             if self._stop:
@@ -305,23 +464,39 @@ class Worker(QThread):
                 self.log.emit(f"[第{ln}行] 私钥无效: {str(e)[:80]}")
                 continue
             self.log.emit(f"\n=== [{idx+1}/{total}] {owner}（第{ln}行）===")
+            # 安全网：单个地址的任何未预期异常都在这里兜住、记录并跳过——
+            # 绝不能让异常逃出 QThread.run()（PyQt 会把逃逸异常当致命错误 abort 整个进程，
+            # 2026-11-09 v6 就因此整批崩溃过一次）
             try:
-                token_ids = self.enum_token_ids(ve, owner)
+                if self.mode == "lp":
+                    self.do_lp(w3, key, owner)
+                elif self.mode == "lpclaim":
+                    self.do_lp_claim(w3, key, owner)
+                else:
+                    try:
+                        token_ids = self.enum_token_ids(ve, owner)
+                    except Exception as e:
+                        self.log.emit(f"  枚举 sAERO 失败: {str(e)[:120]}")
+                        self.results.append((owner, "-", 0, f"枚举失败: {str(e)[:100]}"))
+                        token_ids = None
+                    if token_ids is not None:
+                        self.log.emit(f"  sAERO 仓位 {len(token_ids)} 个: {token_ids if token_ids else ''}")
+                        if self.mode == "allocate":
+                            self.do_allocate(w3, alloc, ve, key, owner, token_ids)
+                        else:
+                            self.do_claim(w3, alloc, ve, key, owner, token_ids)
             except Exception as e:
-                self.log.emit(f"  枚举 sAERO 失败: {str(e)[:120]}")
-                self.results.append((owner, "-", 0, f"枚举失败: {str(e)[:100]}"))
-                continue
-            self.log.emit(f"  sAERO 仓位 {len(token_ids)} 个: {token_ids if token_ids else ''}")
-            if self.mode == "allocate":
-                self.do_allocate(w3, alloc, ve, key, owner, token_ids)
-            else:
-                self.do_claim(w3, alloc, ve, key, owner, token_ids)
+                self.log.emit(f"  ⚠ 本地址处理异常（已跳过，不影响后续地址）: {str(e)[:140]}")
+                self.results.append((owner, "-", 0, f"处理异常: {str(e)[:100]}"))
             if self._stop:
                 self.log.emit("已停止")
                 break
             if idx < total - 1 and self.iv_max > 0:
                 time.sleep(random.uniform(self.iv_min, self.iv_max))
-        self.finish()
+        try:
+            self.finish()
+        except Exception as e:
+            self.log.emit(f"汇总/写 CSV 异常（不影响已完成的交易）: {str(e)[:120]}")
         self.finished_all.emit()
 
     def finish(self):
@@ -343,6 +518,7 @@ class Worker(QThread):
 
     # ---------- 分配 ----------
     def do_allocate(self, w3, alloc, ve, key, owner, token_ids):
+        leaf = w3.eth.contract(address=LEAF_VOTER, abi=LEAF_ABI)
         now = int(time.time())
         for tid in token_ids:
             if self._stop:
@@ -365,32 +541,73 @@ class Worker(QThread):
             if amount == 0:
                 self.results.append((owner, tid, 0, "余额为 0，跳过"))
                 continue
-            if current >= amount and not self.force:
-                self.results.append((owner, tid, amount / 1e18, "链级已全额分配，跳过（勾选强投可强投）"))
-                self.log.emit("    链级已全额分配，跳过（避免无意义刷新冷却）")
+            if self.min_alloc > 0 and amount < int(self.min_alloc * 1e18):
+                self.results.append((owner, tid, amount / 1e18,
+                                     f"可分配额小于最小分配额 {self.min_alloc:g} AERO，跳过"))
+                self.log.emit(f"    可分配额 {amount/1e18:.6f} < 最小分配额 {self.min_alloc:g} AERO，跳过")
                 continue
-            delta = amount - current
-            fn = alloc.functions.allocate(
-                tid,
-                [(BASE_CHAIN_ID, delta, 0, 0)],
-                [(BASE_CHAIN_ID, 0, 0, [(self.pool, amount, b"")])],
-                owner,
-            )
+            # 跳过判断要看「投在哪个池」：只有已全额且全部在目标池，才算真的投过了；
+            # 已全额但在别的池 = 还没执行本次目标，必须整体改投（不需要强投）
+            try:
+                gauges_now = [Web3.to_checksum_address(g)
+                              for g in leaf.functions.allocatedGauges(tid).call()]
+            except Exception as e:
+                self.log.emit(f"  tokenId {tid}: 读当前分配池失败 {str(e)[:100]}")
+                self.results.append((owner, tid, 0, f"读分配池失败: {str(e)[:100]}"))
+                continue
+            on_target_only = len(gauges_now) == 1 and gauges_now[0] == self.pool
+            over = current - amount if current > amount else 0
+            if over:
+                self.log.emit(f"    ⚠ 链级已分配比当前余额多 {over/1e18:.6f}（部分 sAERO 可能已被转出/存入 Autopilot 等）；"
+                              "合约校验 gauge 合计必须 == 已分配 + delta、delta 不可为负，allocate 无法调减总额")
+            if current >= amount and on_target_only and not self.force:
+                note = "已全额分配在目标池，跳过（勾选强投可重投）"
+                self.results.append((owner, tid, amount / 1e18, note))
+                self.log.emit("    " + note)
+                continue
+            if current >= amount:
+                # 已全额/超额：链级总额不变，整体改投目标池（在别的池时不勾强投也执行；
+                # 已在目标池而走到这里 = 强投重投）
+                delta = 0
+                target_total = current
+                if not on_target_only:
+                    where = ", ".join(g[:10] + "…" for g in gauges_now) or "无"
+                    self.log.emit(f"    当前分配在其他池（{where}），将整体改投目标池（总额不变）")
+            else:
+                delta = amount - current
+                target_total = amount
+                if current > 0 and not on_target_only:
+                    self.log.emit("    当前分配在其他池，将一并改投目标池并补足全额")
+            try:
+                fn = alloc.functions.allocate(
+                    tid,
+                    [(BASE_CHAIN_ID, delta, 0, 0)],
+                    [(BASE_CHAIN_ID, 0, 0, [(self.pool, target_total, b"")])],
+                    owner,
+                )
+            except Exception as e:
+                self.log.emit(f"    构造 allocate 交易失败（已跳过该仓位）: {str(e)[:120]}")
+                self.results.append((owner, tid, amount / 1e18, f"构造失败: {str(e)[:100]}"))
+                continue
             ok_sim, err = self.simulate(fn, owner)
             if not ok_sim:
                 self.log.emit(f"    模拟未通过（多半是冷却未到）: {err}")
                 self.results.append((owner, tid, amount / 1e18, f"模拟未通过: {err}"))
                 continue
             if not self.execute:
-                self.log.emit(f"    [试运行] 模拟通过 —— 将把 {amount/1e18:.6f} 全额投给目标池（delta={delta/1e18:.6f}）")
+                if current >= amount:
+                    verb = "重投" if on_target_only else "改投"
+                    self.log.emit(f"    [试运行] 模拟通过 —— 将把已分配的 {target_total/1e18:.6f} 整体{verb}目标池（链级总额不变）")
+                else:
+                    self.log.emit(f"    [试运行] 模拟通过 —— 将把 {amount/1e18:.6f} 全额投给目标池（delta={delta/1e18:.6f}）")
                 self.results.append((owner, tid, amount / 1e18, "dry-run 可分配"))
                 continue
             try:
                 txh, ok_tx = self.send_tx(w3, key, fn)
                 self.log.emit(f"    allocate 已发送 tx={txh} status={'成功' if ok_tx else '失败'}")
                 after = self.read_retry(
-                    lambda: alloc.functions.allocationChainAmounts(tid, BASE_CHAIN_ID).call(), amount)
-                if ok_tx and after == amount:
+                    lambda: alloc.functions.allocationChainAmounts(tid, BASE_CHAIN_ID).call(), target_total)
+                if ok_tx and after == target_total:
                     self.log.emit("    ✓ 分配已生效")
                     self.results.append((owner, tid, amount / 1e18, "已分配"))
                 else:
@@ -429,6 +646,11 @@ class Worker(QThread):
                 try:
                     mgr_addr = freg.functions.gaugeToRewards(g).call()
                     if int(mgr_addr, 16) == 0:
+                        # 多数池的 rewards 按 gauge 注册：池 -> gauge -> manager 再查一次
+                        gauge_addr = freg.functions.targetToGauge(g).call()
+                        if int(gauge_addr, 16):
+                            mgr_addr = freg.functions.gaugeToRewards(gauge_addr).call()
+                    if int(mgr_addr, 16) == 0:
                         self.log.emit(f"  tokenId {tid} 池 {g}: 无 rewards manager，跳过")
                         continue
                     mgr = w3.eth.contract(address=mgr_addr, abi=MGR_ABI)
@@ -442,7 +664,18 @@ class Worker(QThread):
                         t0 = mgr.functions.token0().call()
                         t1 = mgr.functions.token1().call()
                         desc.append(f"手续费 {f0/1e18:.6f} {sym(t0)} + {f1/1e18:.6f} {sym(t1)}（池 {g[:10]}…）")
-                    for pid in range(mgr.functions.incentiveCount().call()):
+                    cnt = mgr.functions.incentiveCount().call()
+                    pids = []
+                    probe = 0
+                    while len(pids) < cnt and probe <= 512:
+                        try:
+                            prog = mgr.functions.incentive(probe).call()
+                            if int(prog[0], 16) != 0:
+                                pids.append(probe)
+                        except Exception:
+                            pass
+                        probe += 1
+                    for pid in pids:
                         amt = mgr.functions.earnedIncentives(tid, pid, max_cp).call()
                         if amt > 0:
                             inc_claims.append((mgr_addr, pid, max_cp))
@@ -455,15 +688,20 @@ class Worker(QThread):
                 self.results.append((owner, tid, 0, "领取-无可领奖励"))
                 continue
             self.log.emit(f"  tokenId {tid} 可领: " + "；".join(desc))
-            fn = alloc.functions.claimRewards(
-                tid, [(BASE_CHAIN_ID, 0, 0, owner, fee_claims, inc_claims)], owner)
+            try:
+                fn = alloc.functions.claimRewards(
+                    tid, [(BASE_CHAIN_ID, 0, 0, owner, fee_claims, inc_claims)], owner)
+            except Exception as e:
+                self.log.emit(f"    构造 claimRewards 交易失败（已跳过该仓位）: {str(e)[:120]}")
+                self.results.append((owner, tid, 0, f"领取-构造失败: {str(e)[:100]}"))
+                continue
             ok_sim, err = self.simulate(fn, owner)
             if not ok_sim:
                 self.log.emit(f"    模拟未通过: {err}")
                 self.results.append((owner, tid, 0, f"领取-模拟未通过: {err}"))
                 continue
             if not self.execute:
-                self.log.emit("    [试运行] 模拟通过 —— 执行时将派发领取")
+                self.log.emit("    [试运行] 模拟通过 —— 执行时将派发领取（奖励由叶子链处理后到账）")
                 self.results.append((owner, tid, 0, "领取-dry-run 可领取"))
                 continue
             try:
@@ -472,43 +710,203 @@ class Worker(QThread):
                 if not ok_tx:
                     self.results.append((owner, tid, 0, "领取-tx 失败"))
                     continue
-                time.sleep(30)  # 处理异步，等一会再复读确认
+                time.sleep(30)  # 叶子处理异步，等一会再复读确认
                 still = 0
                 for (mgr_addr, max_cp) in fee_claims:
                     mgr = w3.eth.contract(address=mgr_addr, abi=MGR_ABI)
                     a0, a1 = mgr.functions.earnedFees(tid, max_cp).call()
                     still += a0 + a1
                 if still == 0:
-                    self.log.emit("    ✓ 已处理，奖励应已到账（激励部分请看钱包余额）")
+                    self.log.emit("    ✓ 叶子已处理，奖励应已到账（激励部分请看钱包余额）")
                     self.results.append((owner, tid, 0, "已领取"))
                 else:
-                    self.results.append((owner, tid, 0, "已派发，处理中"))
+                    self.results.append((owner, tid, 0, "已派发，叶子处理中（稍后复查或重跑领取确认）"))
             except Exception as e:
                 self.results.append((owner, tid, 0, f"领取-发送失败: {str(e)[:120]}"))
+
+    # ---------- 组 LP（低边 + 自动全额质押，与 aero_lp_qt_v6 逻辑一致） ----------
+    def do_lp(self, w3, key, owner):
+        aero_c, usdc_c, gauge_c, router_c, planner = self.lp_ctx
+        try:
+            bal_a = aero_c.functions.balanceOf(owner).call()
+            bal_u = usdc_c.functions.balanceOf(owner).call()
+            plan = planner.plan(bal_a, bal_u, self.min_deploy_usd, self.slip_bps)
+        except Exception as e:
+            self.log.emit(f"  组LP 读取/规划失败: {str(e)[:120]}")
+            self.results.append((owner, "LP", 0, f"组LP-读取失败: {str(e)[:100]}"))
+            return
+        self.log.emit(f"  余额 AERO {bal_a/1e18:.4f} / USDC {bal_u/1e6:.2f}"
+                      f"（AERO 价 ${plan['price']:.4f}，合计 ${plan['total_usd']:.2f}）")
+        if plan["skip"]:
+            self.log.emit(f"    跳过：{plan['skip']}")
+            self.results.append((owner, "LP", 0, f"组LP-跳过: {plan['skip']}"))
+            return
+        self.log.emit(f"    按低边入池 ≈ AERO {plan['use_a']/1e18:.4f} + USDC {plan['use_u']/1e6:.2f}"
+                      f"（约 ${plan['paired_usd']:.2f}），预计 LP {plan['exp_lp']/1e18:.6f} 并全额质押")
+        self.log.emit(f"    多出留在钱包：AERO {plan['left_a']/1e18:.4f} / USDC {plan['left_u']/1e6:.2f}")
+        if not self.execute:
+            self.results.append((owner, "LP", round(plan["paired_usd"], 2), "组LP-dry-run 已规划"))
+            return
+        try:
+            g_before = gauge_c.functions.balanceOf(owner).call()
+        except Exception as e:
+            self.results.append((owner, "LP", 0, f"组LP-读质押余额失败: {str(e)[:100]}"))
+            return
+        for tok_c, name, need in ((aero_c, "AERO", plan["spend_a"]),
+                                  (usdc_c, "USDC", plan["spend_u"])):
+            try:
+                allow = tok_c.functions.allowance(owner, META_ROUTER).call()
+                if allow < need:
+                    self.log.emit(f"    授权 {name} → MetaRouter（无限额，一次性）…")
+                    self.send_tx(w3, key, tok_c.functions.approve(META_ROUTER, MAX_U256))
+                    confirmed = False
+                    for _ in range(20):
+                        time.sleep(2)
+                        try:
+                            allow = tok_c.functions.allowance(owner, META_ROUTER).call()
+                        except Exception:
+                            continue
+                        if allow >= need:
+                            confirmed = True
+                            break
+                    if not confirmed:
+                        self.results.append((owner, "LP", 0, f"组LP-{name} 授权已发但 40 秒内链上未确认"))
+                        return
+                    self.log.emit(f"    {name} 授权已在链上确认")
+            except Exception as e:
+                self.results.append((owner, "LP", 0, f"组LP-授权失败: {str(e)[:100]}"))
+                return
+        cmds, inputs = encode_lp_inputs(plan)
+        deadline = int(time.time()) + 1800
+        fn = router_c.functions.execute(cmds, inputs, deadline)
+        ok_sim, err = False, ""
+        for attempt in range(6):
+            ok_sim, err = self.simulate(fn, owner)
+            if ok_sim:
+                break
+            if attempt < 5:
+                self.log.emit(f"    execute 模拟第 {attempt + 1} 次未通过（多为 RPC 节点滞后），3 秒后重试…")
+                time.sleep(3)
+        if not ok_sim:
+            self.results.append((owner, "LP", 0, f"组LP-模拟未通过: {err}"))
+            return
+        try:
+            txh, ok_tx = self.send_tx(w3, key, fn)
+        except Exception as e:
+            self.results.append((owner, "LP", 0, f"组LP-发送失败: {str(e)[:120]}"))
+            return
+        self.log.emit(f"    execute 已发送 tx={txh} status={'成功' if ok_tx else '失败'}")
+        if not ok_tx:
+            self.results.append((owner, "LP", 0, "组LP-tx 失败"))
+            return
+        g_after = None
+        for _ in range(20):
+            try:
+                cur = gauge_c.functions.balanceOf(owner).call()
+            except Exception:
+                cur = None
+            if cur is not None and cur > g_before:
+                g_after = cur
+                break
+            time.sleep(3)
+        if g_after is not None:
+            self.log.emit(f"    ✓ 已质押 LP {(g_after - g_before)/1e18:.6f}")
+            self.results.append((owner, "LP", round(plan["paired_usd"], 2), "组LP-已质押"))
+        else:
+            self.log.emit("    ⚠ execute 已上链成功，但 60 秒内复核未读到 gauge 余额增加"
+                          "（多为 RPC 滞后）——记为待复核，请勿当作失败重跑")
+            self.results.append((owner, "LP", round(plan["paired_usd"], 2),
+                                 f"组LP-已上链待复核 tx={txh}"))
+
+    # ---------- LP 奖励领取（gauge 排放 claimEmissions，本人领取） ----------
+    def do_lp_claim(self, w3, key, owner):
+        aero_c, _usdc_c, gauge_c, _router_c, _planner = self.lp_ctx
+        try:
+            staked = gauge_c.functions.balanceOf(owner).call()
+            earned = gauge_c.functions.earned(owner).call()
+            deferred = gauge_c.functions.deferredEmissions(owner).call()
+        except Exception as e:
+            self.log.emit(f"  LP奖励 读取失败: {str(e)[:120]}")
+            self.results.append((owner, "LP奖励", 0, f"LP奖励-读取失败: {str(e)[:100]}"))
+            return
+        self.log.emit(f"  质押 LP {staked/1e18:.6f} | 待领排放 {earned/1e18:.6f} AERO"
+                      + (f" | 另有递延排放 {deferred/1e18:.6f}（本次领取不含）" if deferred else ""))
+        if earned <= 0:
+            self.log.emit("    无可领排放，跳过")
+            self.results.append((owner, "LP奖励", 0, "LP奖励-无可领，跳过"))
+            return
+        fn = gauge_c.functions.claimEmissions(owner, owner)
+        ok_sim, err = self.simulate(fn, owner)
+        if not ok_sim:
+            self.log.emit(f"    模拟未通过: {err}")
+            self.results.append((owner, "LP奖励", earned / 1e18, f"LP奖励-模拟未通过: {err}"))
+            return
+        if not self.execute:
+            self.log.emit("    [试运行] 模拟通过 —— 执行时将把排放领到本钱包")
+            self.results.append((owner, "LP奖励", earned / 1e18, "LP奖励-dry-run 可领取"))
+            return
+        try:
+            bal_before = aero_c.functions.balanceOf(owner).call()
+        except Exception:
+            bal_before = None
+        try:
+            txh, ok_tx = self.send_tx(w3, key, fn)
+        except Exception as e:
+            self.results.append((owner, "LP奖励", earned / 1e18, f"LP奖励-发送失败: {str(e)[:120]}"))
+            return
+        self.log.emit(f"    claimEmissions 已发送 tx={txh} status={'成功' if ok_tx else '失败'}")
+        if not ok_tx:
+            self.results.append((owner, "LP奖励", earned / 1e18, "LP奖励-tx 失败"))
+            return
+        got = None
+        settled = False
+        for _ in range(20):
+            time.sleep(3)
+            try:
+                now_bal = aero_c.functions.balanceOf(owner).call()
+                now_earned = gauge_c.functions.earned(owner).call()
+            except Exception:
+                continue
+            if bal_before is not None and now_bal > bal_before:
+                got = now_bal - bal_before
+                break
+            if now_earned < earned // 2:
+                settled = True
+                break
+        if got is not None:
+            self.log.emit(f"    ✓ 已到账 {got/1e18:.6f} AERO")
+            self.results.append((owner, "LP奖励", got / 1e18, "LP奖励-已领取"))
+        elif settled:
+            self.log.emit("    ✓ 排放已结清（钱包余额增量未读到，可能与组 LP 等变动交叠）")
+            self.results.append((owner, "LP奖励", earned / 1e18, "LP奖励-已领取（排放已结清）"))
+        else:
+            self.log.emit("    ⚠ 已上链成功，但 60 秒内未确认到账（多为 RPC 滞后）"
+                          "——记为待复核，请勿当作失败重跑")
+            self.results.append((owner, "LP奖励", earned / 1e18,
+                                 f"LP奖励-已上链待复核 tx={txh}"))
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Aero sAERO 批量分配 / 领取 v3")
+        self.setWindowTitle("Aero sAERO 批量分配 / 领取 + 组LP / LP奖励 v10")
         self.resize(1020, 680)
         self.worker = None
         self.target_pool = DEFAULT_POOL
+        self._last_inputdata_key = ""
+        self._inputdata_error = None
 
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
 
-        # inputdata 粘贴框（显示）：粘贴一笔 allocate 交易的 inputdata 解析目标池
+        # inputdata 粘贴框：粘贴后自动解析并替换目标池（与原版 vote_qt 一样，无需点按钮）
         row = QHBoxLayout()
         row.addWidget(QLabel("inputdata:"))
         self.inputdata_edit = QTextEdit()
-        self.inputdata_edit.setPlaceholderText("粘贴一笔「投票/分配」交易的 inputdata（0x 开头），点右侧解析，目标池会显示在日志里")
+        self.inputdata_edit.setPlaceholderText("粘贴一笔「投票/分配」交易的 inputdata（0x 开头），粘贴后自动解析并替换目标池；清空恢复默认池")
         self.inputdata_edit.setFixedHeight(56)
         row.addWidget(self.inputdata_edit, 1)
-        btn_parse = QPushButton("解析目标池")
-        btn_parse.clicked.connect(self.parse_inputdata)
-        row.addWidget(btn_parse)
         layout.addLayout(row)
 
         # 按钮行：运行/执行 + 间隔 + 打乱/强投
@@ -553,19 +951,64 @@ class MainWindow(QMainWindow):
         self.gas_spin.setSpecialValueText("自动")
         self.gas_spin.setFixedWidth(105)
         row.addWidget(self.gas_spin)
+        row.addWidget(QLabel("最小分配"))
+        self.min_alloc_spin = QDoubleSpinBox()
+        self.min_alloc_spin.setRange(0, 1000000)
+        self.min_alloc_spin.setDecimals(2)
+        self.min_alloc_spin.setValue(10)
+        self.min_alloc_spin.setSuffix(" AERO")
+        self.min_alloc_spin.setFixedWidth(95)
+        self.min_alloc_spin.setToolTip("分配时：仓位可分配额小于此值的跳过（这类小仓位多为没锁满 4 年、接近解锁期限的）；填 0 = 不启用此过滤")
+        row.addWidget(self.min_alloc_spin)
         layout.addLayout(row)
+
+        # 第二行按钮：组 LP / LP 奖励（与第一行共用间隔/随机打乱/Gas）
+        row2 = QHBoxLayout()
+        self.btn_lp_dry = QPushButton("组LP・试运行")
+        self.btn_lp_dry.clicked.connect(lambda: self.start_task("lp", False))
+        row2.addWidget(self.btn_lp_dry)
+        self.btn_lp_exec = QPushButton("组LP・执行")
+        self.btn_lp_exec.clicked.connect(lambda: self.start_task("lp", True))
+        row2.addWidget(self.btn_lp_exec)
+        self.btn_lpc_dry = QPushButton("LP奖励・试运行")
+        self.btn_lpc_dry.clicked.connect(lambda: self.start_task("lpclaim", False))
+        row2.addWidget(self.btn_lpc_dry)
+        self.btn_lpc_exec = QPushButton("LP奖励・执行")
+        self.btn_lpc_exec.clicked.connect(lambda: self.start_task("lpclaim", True))
+        row2.addWidget(self.btn_lpc_exec)
+        row2.addWidget(QLabel("最小入池 $"))
+        self.min_deploy = QDoubleSpinBox()
+        self.min_deploy.setRange(0, 100000)
+        self.min_deploy.setDecimals(2)
+        self.min_deploy.setValue(2.0)
+        self.min_deploy.setFixedWidth(85)
+        self.min_deploy.setToolTip("组 LP：按低边实际能入池的金额低于此值时跳过（避免尘埃仓位）")
+        row2.addWidget(self.min_deploy)
+        row2.addWidget(QLabel("滑点 bps"))
+        self.slip_spin = QSpinBox()
+        self.slip_spin.setRange(0, 2000)
+        self.slip_spin.setValue(50)
+        self.slip_spin.setFixedWidth(70)
+        row2.addWidget(self.slip_spin)
+        row2.addStretch(1)
+        layout.addLayout(row2)
 
         # 日志框（占满剩余空间）
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setFont(QFont("Menlo", 11))
         layout.addWidget(self.log_box, 1)
+        # 日志框建好后再接自动解析，确保粘贴触发时能立即显示结果。
+        self.inputdata_edit.textChanged.connect(self.auto_parse_inputdata)
 
         self.action_buttons = [self.btn_alloc_dry, self.btn_alloc_exec,
-                               self.btn_claim_dry, self.btn_claim_exec]
+                               self.btn_claim_dry, self.btn_claim_exec,
+                               self.btn_lp_dry, self.btn_lp_exec,
+                               self.btn_lpc_dry, self.btn_lpc_exec]
 
-        self.log("界面 v3 已加载（带自定义 Gas：显示「自动」= 自动估算）")
-        self.log(f"默认目标池: {DEFAULT_POOL}（WETH/cbBTC 池；粘贴 inputdata 解析可更换）")
+        self.log("界面 v10 已加载（带自定义 Gas：显示「自动」= 自动估算）")
+        self.log(f"默认目标池: {DEFAULT_POOL}（WETH/cbBTC 池；粘贴 inputdata 后自动解析并替换，清空恢复默认）")
+        self.log(f"组 LP / LP 奖励：AERO/USDC 全范围池 {LP_POOL}，质押 gauge {LP_GAUGE}（第二行按钮，与第一行共用间隔/打乱/Gas）")
         path = find_vote_txt()
         if path:
             try:
@@ -580,21 +1023,55 @@ class MainWindow(QMainWindow):
         ts = datetime.now().strftime("%H:%M:%S")
         self.log_box.append(f"[{ts}] {msg}")
 
-    def parse_inputdata(self):
+    def auto_parse_inputdata(self):
+        """inputdata 变化时自动解析；有效内容立即替换目标池。
+
+        与原版 vote_qt 相同，编辑过程中的半截/无效内容不刷失败日志；错误先记下，
+        真正启动分配时由 sync_target_pool_from_inputdata() 严格拦截，避免误用旧池。
+        """
         raw = self.inputdata_edit.toPlainText().strip()
-        if not raw:
-            self.log("inputdata 框是空的：先粘贴一笔 allocate 交易的 inputdata")
+        key = "".join(raw.split()).lower()
+        if key == self._last_inputdata_key:
             return
+        self._last_inputdata_key = key
+
+        if not key:
+            changed = self.target_pool != DEFAULT_POOL or self._inputdata_error is not None
+            self.target_pool = DEFAULT_POOL
+            self._inputdata_error = None
+            if changed:
+                self.log(f"inputdata 已清空，目标池恢复默认: {DEFAULT_POOL}")
+            return
+
         try:
             tid, pools = parse_allocate_inputdata(raw)
         except ValueError as e:
-            self.log(f"解析失败：{e}")
+            self._inputdata_error = str(e)
             return
+
+        self._inputdata_error = None
         self.target_pool = pools[0][0]
         detail = "；".join(f"{addr}（{amt/1e18:.4f}）" for addr, amt in pools)
-        self.log(f"✓ 解析成功（样本 tokenId {tid}）：目标池 = {detail} —— 已设为分配目标池")
+        if len(pools) == 1:
+            self.log(f"✓ 已自动解析（样本 tokenId {tid}）：目标池 = {detail} —— 已替换分配目标池")
+        else:
+            self.log(f"✓ 已自动解析（样本 tokenId {tid}，共 {len(pools)} 个池）：{detail} "
+                     f"—— 沿用第一个池 {self.target_pool} 作为分配目标池")
+
+    def sync_target_pool_from_inputdata(self):
+        """启动分配前复核输入框；非空但无效时抛错，绝不静默沿用默认池或上一个池。"""
+        self.auto_parse_inputdata()
+        if self._inputdata_error:
+            raise ValueError(self._inputdata_error)
 
     def start_task(self, mode, execute):
+        if mode == "allocate":
+            try:
+                self.sync_target_pool_from_inputdata()
+            except ValueError as e:
+                self.log(f"inputdata 解析失败，未启动分配：{e}")
+                QMessageBox.warning(self, "inputdata 解析失败", str(e))
+                return
         path = find_vote_txt()
         if not path:
             QMessageBox.warning(self, "未找到 vote.txt", "请把 vote.txt 放在脚本同目录")
@@ -612,24 +1089,44 @@ class MainWindow(QMainWindow):
             random.shuffle(keys)
         iv_min = min(self.iv_min.value(), self.iv_max.value())
         iv_max = max(self.iv_min.value(), self.iv_max.value())
+        action_names = {"allocate": "分配", "claim": "领取",
+                        "lp": "组LP", "lpclaim": "LP奖励领取"}
         if execute:
-            action = "分配" if mode == "allocate" else "领取"
-            extra = f"\n目标池: {self.target_pool}" if mode == "allocate" else ""
+            extra = ""
+            if mode == "allocate":
+                extra = f"\n目标池: {self.target_pool}"
+            elif mode == "lp":
+                extra = f"\n池: AERO/USDC 全范围池 {LP_POOL}（按低边组，自动全额质押）"
+            elif mode == "lpclaim":
+                extra = f"\n领取对象: gauge {LP_GAUGE} 的排放奖励（AERO）"
             if QMessageBox.question(
                     self, "确认执行",
-                    f"将对 {len(keys)} 个地址执行【{action}】并发送真实交易{extra}，继续？") != QMessageBox.StandardButton.Yes:
+                    f"将对 {len(keys)} 个地址执行【{action_names[mode]}】并发送真实交易{extra}，继续？") != QMessageBox.StandardButton.Yes:
                 return
         gas_val = self.gas_spin.value()
         self.worker = Worker(mode, execute, keys, self.target_pool,
-                             self.force_check.isChecked(), iv_min, iv_max, gas_val)
+                             self.force_check.isChecked(), iv_min, iv_max, gas_val,
+                             self.min_deploy.value(), self.slip_spin.value(),
+                             min_alloc=self.min_alloc_spin.value())
         self.worker.log.connect(self.log)
         self.worker.finished_all.connect(self.task_done)
         for b in self.action_buttons:
             b.setEnabled(False)
         self.btn_stop.setEnabled(True)
-        self.log(f"开始{'领取' if mode == 'claim' else '分配'}（{'执行' if execute else '试运行'}）：{len(keys)} 个地址"
+        detail = ""
+        if mode == "allocate":
+            detail = f"，目标池 {self.target_pool}"
+            if self.min_alloc_spin.value() > 0:
+                detail += f"，可分配额 < {self.min_alloc_spin.value():g} AERO 的仓位跳过"
+        elif mode == "claim":
+            detail = "；池与奖励合约按各仓位链上分配自动识别"
+        elif mode == "lp":
+            detail = f"；池 {LP_POOL}，按低边组 + 自动质押，最小入池 ${self.min_deploy.value():.2f}，滑点 {self.slip_spin.value()} bps"
+        elif mode == "lpclaim":
+            detail = f"；领取 gauge {LP_GAUGE} 的排放（AERO）"
+        self.log(f"开始{action_names[mode]}（{'执行' if execute else '试运行'}）：{len(keys)} 个地址"
                  + ("，顺序已随机打乱" if self.shuffle_check.isChecked() else "")
-                 + (f"，目标池 {self.target_pool}" if mode == "allocate" else "；池与奖励合约按各仓位链上分配自动识别")
+                 + detail
                  + (f"，地址间隔 {iv_min}~{iv_max} 秒随机" if iv_max > 0 else "")
                  + (f"，Gas 手动 {gas_val:,}" if gas_val > 0 else "，Gas 自动估算"))
         self.worker.start()
