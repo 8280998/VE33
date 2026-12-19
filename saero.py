@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Aero（新系统）sAERO 批量分配 / 领取 + 组 LP / LP 奖励 —— Qt 界面版 v10
+Aero（新系统）sAERO 批量分配 / 领取 + 组 LP / LP 奖励 —— Qt 界面版 v12
 
 界面（极简）：
 - inputdata 粘贴框：粘贴一笔 allocate 交易的 inputdata 后自动解析，并立即替换
@@ -26,6 +26,25 @@ Aero（新系统）sAERO 批量分配 / 领取 + 组 LP / LP 奖励 —— Qt �
   按低边组（不调平、不换币），经 MetaRouter 一笔原子完成组 LP + 100% 质押进
   gauge 0xd424BA8c…；编码与用户手动 tx 逐字节比对验证；授权按需 + 轮询确认、
   execute 模拟重试、质押复核轮询 60 秒，复核超时记「待复核」不算失败。
+- v12 提速（2026-12-19，用户反馈 v11 全集扫描太慢）：v11 对候选管理器逐个 program
+  串行查 earnedIncentives（单个 34-program 的管理器就要约 70 次串行 RPC，实测约
+  50 秒/仓位）。v12 改为：earnedIncentives 全部 Multicall3 批量读（programId 由协议
+  顺序分配 1..incentiveCount、源码核实无缺口，批量失败的个别项逐个补读）；管理器
+  元信息（incentiveCount/token0/token1）按管理器整批缓存、只查一次；复核的手续费
+  读取也改批量。扫描范围与拼参逻辑与 v11 完全一致，活链实测三仓位待领逐项金额与
+  v11 相同，耗时降到 3–7 秒/仓位（首个仓位含一次性全集枚举）；分叉用 v12 本体执行
+  7217：一笔领完 42 项、复核全归零、独立重扫无可领。
+- v11 修复（2026-12-19，用户反馈「有多个奖励时只领取其中一个」）：根因是 v10 及以前的
+  领取只扫仓位「当前」分配的池（LeafVoter.allocatedGauges 只返回现池）——仓位以前投过
+  的池里累积的手续费/激励不会跟着分配走、也不会被扫到。实测 tokenId 6032/7305 现池
+  只有尘埃，但旧池 0x77E3… 的管理器里还躺着约 812 / 761 AERO 待领（手续费 307/288 +
+  激励 program 1 的 503/472 等），WETH/cbBTC 管理器里也各有零头。v11 改为全集扫描：
+  经 FactoryRegistry 枚举全部 gauge→奖励管理器（当前 344 个，Multicall3 批量读、
+  每批运行只枚举一次并缓存），逐个查 earnedFees + 检查点索引筛出有历史的，再逐个
+  program 查 earnedIncentives，全部拼进同一笔 claimRewards 一次领完（已在 Base 分叉
+  上用 6032 实测：一笔 3 个手续费 + 32 个激励 claim、gas 约 567 万、领后三处全归零；
+  7158 的 22 个 program 也已在分叉复测全领）。领取后复核改为手续费+激励一起复查并
+  报剩余。无当前分配的仓位不再跳过（历史池可能仍有待领）。
 - v10 界面修正（2026-12-16，用户要求恢复原版操作）：移除「解析目标池」按钮，
   inputdata 一粘贴就自动解析并替换默认目标池；清空输入框恢复默认池。编辑中的
   半截/无效内容不刷失败日志、也不会误改目标池，但启动分配前会严格复核并拦截。
@@ -157,6 +176,10 @@ FR_ABI = [
      "outputs": [{"name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
     {"inputs": [{"name": "_target", "type": "address"}], "name": "targetToGauge",
      "outputs": [{"name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [], "name": "gaugeFactories",
+     "outputs": [{"name": "", "type": "address[]"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [{"name": "_factory", "type": "address"}], "name": "factoryToGauges",
+     "outputs": [{"name": "", "type": "address[]"}], "stateMutability": "view", "type": "function"},
 ]
 MGR_ABI = [
     {"inputs": [{"name": "_tokenId", "type": "uint256"}, {"name": "_maxCheckpoints", "type": "uint256"}],
@@ -180,6 +203,19 @@ MGR_ABI = [
      "stateMutability": "view", "type": "function"},
     {"inputs": [], "name": "token1", "outputs": [{"name": "", "type": "address"}],
      "stateMutability": "view", "type": "function"},
+    {"inputs": [{"name": "_tokenId", "type": "uint256"}], "name": "userRewardCheckpointIndex",
+     "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+]
+# Multicall3（Base 主网规范地址）：领取全集扫描用它把几百个管理器的只读调用打包成几次请求
+MC3_ADDR = Web3.to_checksum_address("0xcA11bde05977b3631167028862bE2a173976CA11")
+MC3_ABI = [
+    {"inputs": [{"components": [
+        {"name": "target", "type": "address"}, {"name": "allowFailure", "type": "bool"},
+        {"name": "callData", "type": "bytes"}], "name": "calls", "type": "tuple[]"}],
+     "name": "aggregate3",
+     "outputs": [{"components": [
+         {"name": "success", "type": "bool"}, {"name": "returnData", "type": "bytes"}],
+         "name": "", "type": "tuple[]"}], "stateMutability": "view", "type": "function"},
 ]
 ERC20_MIN_ABI = [
     {"inputs": [], "name": "symbol", "outputs": [{"name": "", "type": "string"}],
@@ -378,6 +414,8 @@ class Worker(QThread):
         self.slip_bps = slip_bps              # 组 LP：滑点（基点）
         self.min_alloc = min_alloc            # 分配：可分配额小于此值（AERO）跳过，0 = 不启用
         self.lp_ctx = None          # 组 LP / LP 奖励模式的合约组，run() 里构建
+        self._mgr_universe = None   # 领取全集扫描的奖励管理器清单 [(地址, max_cp)]，每批只枚举一次
+        self._mgr_meta = {}         # 管理器元信息缓存 {地址: (incentiveCount, token0, token1)}，整批共用
         self._stop = False
         self.results = []
 
@@ -616,6 +654,88 @@ class Worker(QThread):
                 self.results.append((owner, tid, amount / 1e18, f"发送失败: {str(e)[:120]}"))
 
     # ---------- 领取 ----------
+    # ---------- 领取全集扫描（v11） ----------
+    # 背景：LeafVoter.allocatedGauges 只返回仓位「当前」分配的池。仓位以前投过的池里
+    # 累积的手续费/激励不随分配迁移，v10 及以前只扫现池 → 历史池奖励永远领不到。
+    # v11 改为：枚举 FactoryRegistry 全部 gauge→奖励管理器（全集），逐个筛查该仓位
+    # 是否有待领（手续费 >0 或检查点索引 >0 说明有过分配历史），命中的再逐 program
+    # 查激励，最后全部拼进同一笔 claimRewards。全集枚举每批只做一次并缓存。
+    @staticmethod
+    def _fn_calldata(fn):
+        try:
+            return fn._encode_transaction_data()
+        except Exception:
+            return fn.w3.eth.contract(address=fn.address, abi=[fn.abi]).encode_abi(
+                fn.fn_name, args=list(fn.args))
+
+    def _batch_fns(self, w3, fns):
+        """批量执行一组 view 调用（输出均为扁平类型）。优先 Multicall3 打包
+        （250 个一包、allowFailure），整体失败时退回逐个 .call()。返回与 fns
+        等长的列表，元素为解码后的元组，失败项为 None。"""
+        if not fns:
+            return []
+        mc = w3.eth.contract(address=MC3_ADDR, abi=MC3_ABI)
+        try:
+            out = []
+            for i in range(0, len(fns), 250):
+                chunk = fns[i:i + 250]
+                req = [(fn.address, True, self._fn_calldata(fn)) for fn in chunk]
+                res = mc.functions.aggregate3(req).call()
+                for fn, item in zip(chunk, res):
+                    ok, data = item[0], item[1]
+                    if not ok or not data:
+                        out.append(None)
+                        continue
+                    types = [o["type"] for o in fn.abi["outputs"]]
+                    try:
+                        vals = list(w3.codec.decode(types, data))
+                        # eth_abi 解出的 address 是小写，web3 建合约只认 EIP-55 校验和地址，必须转
+                        vals = [Web3.to_checksum_address(v) if t == "address" else v
+                                for t, v in zip(types, vals)]
+                        out.append(tuple(vals))
+                    except Exception:
+                        out.append(None)
+            return out
+        except Exception:
+            out = []
+            for fn in fns:
+                try:
+                    out.append(tuple(fn.call()))
+                except Exception:
+                    out.append(None)
+            return out
+
+    def _manager_universe(self, w3):
+        """全部奖励管理器 [(地址, max_cp)]，每批运行只枚举一次。枚举失败返回 []，
+        调用方会退回「只扫当前池」的旧行为并打日志。"""
+        if self._mgr_universe is not None:
+            return self._mgr_universe
+        freg = w3.eth.contract(address=FACTORY_REGISTRY, abi=FR_ABI)
+        try:
+            gauges = []
+            for fac in freg.functions.gaugeFactories().call():
+                gauges.extend(freg.functions.factoryToGauges(fac).call())
+            fns = [freg.functions.gaugeToRewards(g) for g in gauges]
+            res = self._batch_fns(w3, fns)
+            mgrs, seen = [], set()
+            for r in res:
+                if r and int(r[0], 16) != 0 and r[0] not in seen:
+                    seen.add(r[0])
+                    mgrs.append(r[0])
+            fns = [w3.eth.contract(address=a, abi=MGR_ABI).functions.MAX_CHECKPOINT_ITERATIONS()
+                   for a in mgrs]
+            res = self._batch_fns(w3, fns)
+            universe = []
+            for a, r in zip(mgrs, res):
+                universe.append((a, r[0] if r else 255))
+            self._mgr_universe = universe
+            self.log.emit(f"  领取全集扫描：已枚举全部奖励管理器 {len(universe)} 个"
+                          f"（含当前池与所有历史池）")
+        except Exception as e:
+            self.log.emit(f"  领取全集枚举失败（退回只扫当前池）: {str(e)[:100]}")
+            self._mgr_universe = []
+        return self._mgr_universe
+
     def do_claim(self, w3, alloc, ve, key, owner, token_ids):
         leaf = w3.eth.contract(address=LEAF_VOTER, abi=LEAF_ABI)
         freg = w3.eth.contract(address=FACTORY_REGISTRY, abi=FR_ABI)
@@ -629,60 +749,123 @@ class Worker(QThread):
                     sym_cache[addr] = addr[:10] + "…"
             return sym_cache[addr]
 
+        universe = self._manager_universe(w3)
+        universe_map = dict(universe)
+
+        def scan(tid, only_mgrs=None):
+            """扫一个仓位在全部（或 only_mgrs 指定的）奖励管理器上的待领奖励。
+            返回 (fee_claims, inc_claims, desc, total_amount)。
+            候选 = 当前池管理器（必扫）∪ 全集中「手续费>0 或检查点索引>0」的管理器
+            （后者说明该仓位曾在那个池分配过、奖励还留在那里）。
+            v12 提速：候选的 incentiveCount/token0/token1 按管理器整批缓存只查一次；
+            earnedIncentives 全部 Multicall3 批量读（programId 由协议顺序分配
+            1..incentiveCount，源码核实无缺口），批量失败的个别项逐个补读不漏。"""
+            fee_claims, inc_claims, desc = [], [], []
+            total = 0
+            fees_map = {}
+            if only_mgrs is not None:
+                cand = [(a, universe_map.get(a, 255)) for a in only_mgrs]
+            else:
+                cur_mgrs = set()
+                try:
+                    for g in leaf.functions.allocatedGauges(tid).call():
+                        try:
+                            ma = freg.functions.gaugeToRewards(g).call()
+                            if int(ma, 16) == 0:
+                                ga = freg.functions.targetToGauge(g).call()
+                                if int(ga, 16):
+                                    ma = freg.functions.gaugeToRewards(ga).call()
+                            if int(ma, 16) != 0:
+                                cur_mgrs.add(ma)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                fns_fees, fns_idx = [], []
+                for a, mcp in universe:
+                    mc = w3.eth.contract(address=a, abi=MGR_ABI)
+                    fns_fees.append(mc.functions.earnedFees(tid, mcp))
+                    fns_idx.append(mc.functions.userRewardCheckpointIndex(tid))
+                res_fees = self._batch_fns(w3, fns_fees)
+                res_idx = self._batch_fns(w3, fns_idx)
+                cand_map = {}
+                for (a, mcp), rf, ri in zip(universe, res_fees, res_idx):
+                    if (rf is not None and (rf[0] or rf[1])) or (ri is not None and ri[0] > 0):
+                        cand_map[a] = mcp
+                        if rf is not None:
+                            fees_map[a] = (rf[0], rf[1])
+                for a in cur_mgrs:
+                    if a not in cand_map:
+                        cand_map[a] = universe_map.get(a, 255)
+                cand = list(cand_map.items())
+            # 候选管理器元信息：整批只查一次（后续仓位直接命中缓存）
+            need_meta = [a for a, _ in cand if a not in self._mgr_meta]
+            if need_meta:
+                fns = []
+                for a in need_meta:
+                    mc = w3.eth.contract(address=a, abi=MGR_ABI)
+                    fns += [mc.functions.incentiveCount(), mc.functions.token0(),
+                            mc.functions.token1()]
+                res = self._batch_fns(w3, fns)
+                for i, a in enumerate(need_meta):
+                    rc, r0, r1 = res[3 * i], res[3 * i + 1], res[3 * i + 2]
+                    self._mgr_meta[a] = (rc[0] if rc else 0,
+                                         r0[0] if r0 else None,
+                                         r1[0] if r1 else None)
+            if only_mgrs is not None:  # 复核路径：手续费也批量读
+                fns = [w3.eth.contract(address=a, abi=MGR_ABI).functions.earnedFees(tid, mcp)
+                       for a, mcp in cand]
+                for (a, mcp), r in zip(cand, self._batch_fns(w3, fns)):
+                    if r is not None:
+                        fees_map[a] = (r[0], r[1])
+            # 全部候选的 earnedIncentives 一次批量读；失败项逐个补读
+            pairs = []
+            for a, mcp in cand:
+                for pid in range(1, self._mgr_meta.get(a, (0,))[0] + 1):
+                    pairs.append((a, pid, mcp))
+            earned_map = {}
+            if pairs:
+                fns = [w3.eth.contract(address=a, abi=MGR_ABI).functions.earnedIncentives(tid, pid, mcp)
+                       for a, pid, mcp in pairs]
+                res = self._batch_fns(w3, fns)
+                retry = []
+                for (a, pid, mcp), r in zip(pairs, res):
+                    if r is not None:
+                        earned_map[(a, pid)] = r[0]
+                    else:
+                        retry.append((a, pid, mcp))
+                for a, pid, mcp in retry:
+                    try:
+                        earned_map[(a, pid)] = w3.eth.contract(
+                            address=a, abi=MGR_ABI).functions.earnedIncentives(tid, pid, mcp).call()
+                    except Exception:
+                        pass
+            for mgr_addr, max_cp in cand:
+                try:
+                    if mgr_addr in fees_map:
+                        f0, f1 = fees_map[mgr_addr]
+                    else:
+                        f0, f1 = w3.eth.contract(address=mgr_addr, abi=MGR_ABI).functions.earnedFees(tid, max_cp).call()
+                    tag = f"管理器 {mgr_addr[:10]}…"
+                    cnt, t0, t1 = self._mgr_meta.get(mgr_addr, (0, None, None))
+                    if f0 or f1:
+                        fee_claims.append((mgr_addr, max_cp))
+                        total += f0 + f1
+                        desc.append(f"手续费 {f0/1e18:.6f} {sym(t0) if t0 else '?'} + {f1/1e18:.6f} {sym(t1) if t1 else '?'}（{tag}）")
+                    for pid in range(1, cnt + 1):
+                        amt = earned_map.get((mgr_addr, pid), 0)
+                        if amt > 0:
+                            inc_claims.append((mgr_addr, pid, max_cp))
+                            total += amt
+                            desc.append(f"激励 program {pid}: {amt/1e18:.6f}（{tag}）")
+                except Exception as e:
+                    self.log.emit(f"  tokenId {tid} 管理器 {mgr_addr[:10]}…: 读待领奖励失败 {str(e)[:100]}")
+            return fee_claims, inc_claims, desc, total
+
         for tid in token_ids:
             if self._stop:
                 return
-            try:
-                gauges = leaf.functions.allocatedGauges(tid).call()
-            except Exception as e:
-                self.results.append((owner, tid, 0, f"领取-读分配池失败: {str(e)[:100]}"))
-                continue
-            if not gauges:
-                self.log.emit(f"  tokenId {tid}: 无分配中的池，跳过")
-                self.results.append((owner, tid, 0, "领取-无分配，跳过"))
-                continue
-            fee_claims, inc_claims, desc = [], [], []
-            for g in gauges:
-                try:
-                    mgr_addr = freg.functions.gaugeToRewards(g).call()
-                    if int(mgr_addr, 16) == 0:
-                        # 多数池的 rewards 按 gauge 注册：池 -> gauge -> manager 再查一次
-                        gauge_addr = freg.functions.targetToGauge(g).call()
-                        if int(gauge_addr, 16):
-                            mgr_addr = freg.functions.gaugeToRewards(gauge_addr).call()
-                    if int(mgr_addr, 16) == 0:
-                        self.log.emit(f"  tokenId {tid} 池 {g}: 无 rewards manager，跳过")
-                        continue
-                    mgr = w3.eth.contract(address=mgr_addr, abi=MGR_ABI)
-                    try:
-                        max_cp = mgr.functions.MAX_CHECKPOINT_ITERATIONS().call()
-                    except Exception:
-                        max_cp = 1000
-                    f0, f1 = mgr.functions.earnedFees(tid, max_cp).call()
-                    if f0 or f1:
-                        fee_claims.append((mgr_addr, max_cp))
-                        t0 = mgr.functions.token0().call()
-                        t1 = mgr.functions.token1().call()
-                        desc.append(f"手续费 {f0/1e18:.6f} {sym(t0)} + {f1/1e18:.6f} {sym(t1)}（池 {g[:10]}…）")
-                    cnt = mgr.functions.incentiveCount().call()
-                    pids = []
-                    probe = 0
-                    while len(pids) < cnt and probe <= 512:
-                        try:
-                            prog = mgr.functions.incentive(probe).call()
-                            if int(prog[0], 16) != 0:
-                                pids.append(probe)
-                        except Exception:
-                            pass
-                        probe += 1
-                    for pid in pids:
-                        amt = mgr.functions.earnedIncentives(tid, pid, max_cp).call()
-                        if amt > 0:
-                            inc_claims.append((mgr_addr, pid, max_cp))
-                            desc.append(f"激励 program {pid}: {amt/1e18:.6f}（池 {g[:10]}…）")
-                except Exception as e:
-                    self.log.emit(f"  tokenId {tid} 池 {g}: 读待领奖励失败 {str(e)[:100]}")
-                    self.results.append((owner, tid, 0, f"领取-读待领失败: {str(e)[:100]}"))
+            fee_claims, inc_claims, desc, _total = scan(tid)
             if not fee_claims and not inc_claims:
                 self.log.emit(f"  tokenId {tid}: 无可领奖励")
                 self.results.append((owner, tid, 0, "领取-无可领奖励"))
@@ -704,23 +887,29 @@ class Worker(QThread):
                 self.log.emit("    [试运行] 模拟通过 —— 执行时将派发领取（奖励由叶子链处理后到账）")
                 self.results.append((owner, tid, 0, "领取-dry-run 可领取"))
                 continue
+            n_items = len(fee_claims) + len(inc_claims)
+            if self.gas_limit and n_items > 8:
+                self.log.emit(f"    ⚠ 本次共 {n_items} 项 claim：多项领取一笔可需数百万 gas，"
+                              f"手动 Gas={self.gas_limit} 可能不够（会整笔失败），建议改自动（填 0）")
             try:
                 txh, ok_tx = self.send_tx(w3, key, fn)
                 self.log.emit(f"    claimRewards 已发送 tx={txh} status={'成功' if ok_tx else '失败'}")
                 if not ok_tx:
                     self.results.append((owner, tid, 0, "领取-tx 失败"))
                     continue
-                time.sleep(30)  # 叶子处理异步，等一会再复读确认
-                still = 0
-                for (mgr_addr, max_cp) in fee_claims:
-                    mgr = w3.eth.contract(address=mgr_addr, abi=MGR_ABI)
-                    a0, a1 = mgr.functions.earnedFees(tid, max_cp).call()
-                    still += a0 + a1
-                if still == 0:
-                    self.log.emit("    ✓ 叶子已处理，奖励应已到账（激励部分请看钱包余额）")
-                    self.results.append((owner, tid, 0, "已领取"))
+                claimed_mgrs = {a for a, _ in fee_claims} | {a for a, _, _ in inc_claims}
+                left = None
+                for _wait in range(6):  # 叶子处理异步：每 5 秒复核一次、最多 30 秒，归零即停（同链通常首轮即归零）
+                    time.sleep(5)
+                    _, _, _, left = scan(tid, only_mgrs=claimed_mgrs)
+                    if left == 0:
+                        break
+                if left == 0:
+                    self.log.emit("    ✓ 已复核：本次领取涉及的管理器手续费与激励全部归零")
+                    self.results.append((owner, tid, 0, "已领取（复核归零）"))
                 else:
-                    self.results.append((owner, tid, 0, "已派发，叶子处理中（稍后复查或重跑领取确认）"))
+                    self.log.emit(f"    ⚠ 复核仍剩约 {left/1e18:.6f} 未归零（叶子处理中或未领全，稍后重跑领取）")
+                    self.results.append((owner, tid, 0, f"已派发，复核仍剩 {left/1e18:.4f}（稍后重跑领取确认）"))
             except Exception as e:
                 self.results.append((owner, tid, 0, f"领取-发送失败: {str(e)[:120]}"))
 
@@ -889,7 +1078,7 @@ class Worker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Aero sAERO 批量分配 / 领取 + 组LP / LP奖励 v10")
+        self.setWindowTitle("Aero sAERO 批量分配 / 领取 + 组LP / LP奖励 v12")
         self.resize(1020, 680)
         self.worker = None
         self.target_pool = DEFAULT_POOL
@@ -1006,7 +1195,7 @@ class MainWindow(QMainWindow):
                                self.btn_lp_dry, self.btn_lp_exec,
                                self.btn_lpc_dry, self.btn_lpc_exec]
 
-        self.log("界面 v10 已加载（带自定义 Gas：显示「自动」= 自动估算）")
+        self.log("界面 v12 已加载（领取全集扫描 + 批量读提速：当前池 + 全部历史池一次领完；带自定义 Gas：显示「自动」= 自动估算）")
         self.log(f"默认目标池: {DEFAULT_POOL}（WETH/cbBTC 池；粘贴 inputdata 后自动解析并替换，清空恢复默认）")
         self.log(f"组 LP / LP 奖励：AERO/USDC 全范围池 {LP_POOL}，质押 gauge {LP_GAUGE}（第二行按钮，与第一行共用间隔/打乱/Gas）")
         path = find_vote_txt()
